@@ -76,3 +76,28 @@ Supported terminals:
 | `xterm` | xterm | Linux |
 
 Session order persists in `~/.tmux/quickdraw-order`. Delete to reset.
+
+## herdr
+
+`scripts/quickdraw-herdr.sh` is the herdr port: tmux sessions map to herdr
+workspaces, and switching happens via `herdr workspace focus <id>`. Same keys as
+the tmux popup except `o` (open in new terminal window), which herdr does not
+need — `M-E` already breaks the current pane out to a new Ghostty window.
+Order persists in `~/.config/herdr/quickdraw-order`; new workspaces are appended
+alphabetically.
+
+Bind it in `~/.config/herdr/config.toml`:
+
+```toml
+[[keys.command]]
+key = ["alt+e"]
+type = "popup"
+command = "\"$HOME/dev/projects/quickdraw/scripts/quickdraw-herdr.sh\""
+description = "quickdraw workspace switcher"
+width = 32
+height = 14
+```
+
+Reload with `herdr server reload-config` and press `Option/Alt+E`.
+
+Debug the list without opening the popup: `scripts/quickdraw-herdr.sh --list`.
