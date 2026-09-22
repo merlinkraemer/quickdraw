@@ -83,8 +83,21 @@ Session order persists in `~/.tmux/quickdraw-order`. Delete to reset.
 workspaces, and switching happens via `herdr workspace focus <id>`. Same keys as
 the tmux popup except `o` (open in new terminal window), which herdr does not
 need — `M-E` already breaks the current pane out to a new Ghostty window.
-Order persists in `~/.config/herdr/quickdraw-order`; new workspaces are appended
-alphabetically.
+
+The popup shows a tree: each workspace is a project row, and its live
+orchestrator sessions are indented underneath as `● N  HH:MM  <title>` (`N` =
+running workers, `HH:MM` = session start, title = newest turn of that session,
+truncated to the popup width). Both row kinds are selectable: `Enter` on a
+workspace focuses it, `Enter` on an orchestrator focuses the workspace and then
+its pane (a dead pane leaves the workspace focused). Order keys (`J`/`K`, shifts,
+slot numbers) stay keyed by workspace and move the orchestrator rows with their
+workspace.
+
+The tree is fed by `pia-sessions` (one TSV row per live orchestrator session),
+resolved from `PATH`, then `$PIA_BIN_DIR`, then
+`$HOME/.pi/agent-astra/bin/pia-sessions`. When it is missing or fails, quickdraw
+degrades to the flat workspace list. Order persists in
+`~/.config/herdr/quickdraw-order`; new workspaces are appended alphabetically.
 
 Bind it in `~/.config/herdr/config.toml`:
 
@@ -100,4 +113,6 @@ height = 14
 
 Reload with `herdr server reload-config` and press `Option/Alt+E`.
 
-Debug the list without opening the popup: `scripts/quickdraw-herdr.sh --list`.
+Debug the tree without opening the popup: `scripts/quickdraw-herdr.sh --list`.
+Deterministic smoke test (stub herdr + stub pia-sessions):
+`scripts/test-quickdraw-herdr.sh`.

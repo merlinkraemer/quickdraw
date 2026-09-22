@@ -1,6 +1,8 @@
 #!/bin/bash
 # quickdraw for herdr — herdr port of scripts/quickdraw.sh (the tmux M-e switcher).
-# Lists herdr workspaces (tmux session ≈ herdr workspace) and focuses the chosen one.
+# Lists herdr workspaces (tmux session ≈ herdr workspace) as a tree: each workspace
+# is a selectable project row, and the live orchestrator sessions of that workspace
+# (from pia-sessions) are indented under it as "● N  HH:MM  title".
 # Bound via [[keys.command]] type="popup" in ~/.config/herdr/config.toml.
 # Debug/smoke test: quickdraw-herdr.sh --list
 # Only re-exec if NOT already in bash 5+ (avoid infinite loop)
@@ -15,6 +17,47 @@ set -u
 
 HERDR="${HERDR_BIN_PATH:-herdr}"
 ORDER_FILE="$HOME/.config/herdr/quickdraw-order"
+# Width of the herdr popup; child rows are truncated to fit it.
+POPUP_WIDTH=32
+
+# Resolves the pia-sessions CLI: PATH, then $PIA_BIN_DIR, then ~/.pi/agent-astra/bin.
+resolve_pia_sessions() {
+  local candidate
+  candidate=$(command -v pia-sessions 2>/dev/null || true)
+  if [ -n "$candidate" ]; then printf '%s\n' "$candidate"; return 0; fi
+  if [ -n "${PIA_BIN_DIR:-}" ] && [ -x "$PIA_BIN_DIR/pia-sessions" ]; then
+    printf '%s\n' "$PIA_BIN_DIR/pia-sessions"; return 0
+  fi
+  if [ -x "$HOME/.pi/agent-astra/bin/pia-sessions" ]; then
+    printf '%s\n' "$HOME/.pi/agent-astra/bin/pia-sessions"; return 0
+  fi
+  return 0
+}
+
+# Emits the raw pia-sessions TSV (workspace_id<TAB>session<TAB>pid<TAB>pane<TAB>title<TAB>HH:MM<TAB>count)
+# or nothing when the CLI is missing/fails, so the popup degrades to the flat workspace list.
+list_orchestrators() {
+  local bin out
+  bin=$(resolve_pia_sessions)
+  [ -n "$bin" ] || return 0
+  out=$("$bin" 2>/dev/null) || return 0
+  [ -n "$out" ] && printf '%s\n' "$out"
+}
+
+# Truncates a title so a child row ("   ● N  HH:MM  title") fits POPUP_WIDTH columns.
+truncate_title() {
+  local title=$1 count=$2 avail
+  avail=$((POPUP_WIDTH - 14 - ${#count}))
+  if [ "$avail" -lt 1 ]; then avail=1; fi
+  if [ "${#title}" -gt "$avail" ]; then
+    if [ "$avail" -eq 1 ]; then
+      title="…"
+    else
+      title="${title:0:$((avail - 1))}…"
+    fi
+  fi
+  printf '%s\n' "$title"
+}
 
 # Emits TSV lines: workspace_id<TAB>label<TAB>number<TAB>focused(true|false)
 list_workspaces() {
@@ -74,31 +117,137 @@ save_order() {
   printf '%s\n' "$@" > "$ORDER_FILE"
 }
 
+# Builds the flat row model from the ordered workspaces and their orchestrators.
+# Globals (parallel arrays):
+#   row_kind[i]    W (workspace/project row) or O (orchestrator child row)
+#   row_ws_idx[i]  display index of the owning workspace
+#   row_ws_id[i]   herdr workspace id
+#   row_text[i]    display text without the 2-column cursor prefix
+#   row_label/pane/session/count/hhmm/title/number: per row kind ("" when N/A)
+# Also refreshes ids[]/labels[] (workspaces only), which order/move use.
+load_rows() {
+  row_kind=(); row_ws_idx=(); row_ws_id=(); row_label=(); row_number=()
+  row_pane=(); row_session=(); row_count=(); row_hhmm=(); row_title=(); row_text=()
+  ids=(); labels=()
+
+  local sessions
+  sessions=$(list_orchestrators)
+  declare -A orcs=()
+  if [ -n "$sessions" ]; then
+    local ws s pid pane title hhmm count orc
+    while IFS=$'\t' read -r ws s pid pane title hhmm count; do
+      [ -z "$ws" ] && continue
+      orc=$(printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s' \
+        "$s" "$pid" "$pane" "$title" "${hhmm:-}" "${count:-0}")
+      if [ -n "${orcs[$ws]+x}" ]; then
+        orcs[$ws]+=$'\n'"$orc"
+      else
+        orcs[$ws]="$orc"
+      fi
+    done <<< "$sessions"
+  fi
+
+  local w=0 id label number
+  while IFS=$'\t' read -r id label number; do
+    [ -z "$id" ] && continue
+    w=$((w + 1))
+    ids+=("$id")
+    labels+=("$label")
+    row_kind+=("W"); row_ws_idx+=("$((w - 1))"); row_ws_id+=("$id")
+    row_label+=("$label"); row_number+=("$w")
+    row_pane+=(""); row_session+=(""); row_count+=(""); row_hhmm+=(""); row_title+=("")
+    row_text+=("$w: $label")
+
+    if [ -n "${orcs[$id]+x}" ]; then
+      local os opid opane otitle ohhmm ocount disp
+      while IFS=$'\x1f' read -r os opid opane otitle ohhmm ocount; do
+        [ -z "$os" ] && continue
+        disp=$(truncate_title "$otitle" "$ocount")
+        row_kind+=("O"); row_ws_idx+=("$((w - 1))"); row_ws_id+=("$id")
+        row_label+=(""); row_number+=("")
+        row_pane+=("$opane"); row_session+=("$os"); row_count+=("$ocount")
+        row_hhmm+=("$ohhmm"); row_title+=("$disp")
+        row_text+=("● ${ocount}  ${ohhmm}  ${disp}")
+      done <<< "${orcs[$id]}"
+    fi
+  done < <(get_ordered_workspaces)
+}
+
 show_list() {
   local current_id=$1
   local selected_idx=$2
-  [ ${#labels[@]} -eq 0 ] && exit 0
+  [ ${#row_text[@]} -eq 0 ] && exit 0
 
   local output=""
   output+=$'\033[H'
   output+=$'\033[?25l'
   output+=$'\033[K\n'
 
-  for i in "${!labels[@]}"; do
-    local name="${labels[$i]}"
-    local num=$((i + 1))
-    local marks=""
-    [ "${ids[$i]}" = "$current_id" ] && marks="*"
+  local i
+  for i in "${!row_text[@]}"; do
+    local prefix="  " marks=""
+    [ "$i" -eq "$selected_idx" ] && prefix="> "
 
-    if [ "$i" -eq "$selected_idx" ]; then
-      output+="> ${num}: ${name} ${marks}"$'\033[K\n'
+    if [ "${row_kind[$i]}" = "W" ]; then
+      [ "${row_ws_id[$i]}" = "$current_id" ] && marks="*"
+      output+="${prefix}${row_text[$i]} ${marks}"$'\033[K\n'
     else
-      output+="  ${num}: ${name} ${marks}"$'\033[K\n'
+      output+="${prefix} ${row_text[$i]}"$'\033[K\n'
     fi
   done
 
   output+=$'\033[J'
   printf '%s' "$output"
+}
+
+# First row index of the workspace block whose display index is $1.
+workspace_row_index() {
+  local target=$1 i
+  for i in "${!row_kind[@]}"; do
+    if [ "${row_kind[$i]}" = "W" ] && [ "${row_ws_idx[$i]}" = "$target" ]; then
+      printf '%s\n' "$i"; return 0
+    fi
+  done
+  printf '0\n'
+}
+
+# Moves the selected row's whole workspace block up/down; the selection follows the block.
+move_selected() {
+  local direction=$1
+  local ws_i="${row_ws_idx[$selected_idx]}"
+  local offset=$(( selected_idx - $(workspace_row_index "$ws_i") ))
+  local new_i=$ws_i
+  move_workspace new_i "$direction" "$ws_i" || return 0
+  load_rows
+  local base
+  base=$(workspace_row_index "$new_i")
+  selected_idx=$((base + offset))
+  [ "$selected_idx" -ge "${#row_kind[@]}" ] && selected_idx=$(( ${#row_kind[@]} - 1 ))
+}
+
+# Pins the selected row's workspace block to a slot (i3-style).
+slot_selected() {
+  local slot=$1
+  local ws_i="${row_ws_idx[$selected_idx]}"
+  local offset=$(( selected_idx - $(workspace_row_index "$ws_i") ))
+  local new_i=$ws_i
+  move_to_slot new_i "$slot" "$ws_i" || return 0
+  load_rows
+  local base
+  base=$(workspace_row_index "$new_i")
+  selected_idx=$((base + offset))
+  [ "$selected_idx" -ge "${#row_kind[@]}" ] && selected_idx=$(( ${#row_kind[@]} - 1 ))
+}
+
+# Enter dispatch: workspace rows focus the workspace; orchestrator rows focus the
+# workspace first, then the pane (if the pane is gone the workspace stays focused).
+activate_row() {
+  local i=$1
+  switch_to "${row_ws_id[$i]}"
+  [ "${row_kind[$i]}" = "O" ] || return 0
+  local pane="${row_pane[$i]}"
+  [ -n "$pane" ] && [ "$pane" != "-" ] && "$HERDR" pane focus "$pane" >/dev/null 2>&1
+  return 0
 }
 
 # Move the selected workspace up/down in the list.
@@ -175,19 +324,11 @@ inner() {
   trap 'tput cnorm' EXIT
 
   current_id=$(detect_current_id)
-  mapfile -t rows < <(get_ordered_workspaces)
-
-  ids=()
-  labels=()
-  local row
-  for row in "${rows[@]}"; do
-    ids+=("${row%%$'\t'*}")
-    labels+=("${row#*$'\t'}")
-  done
+  load_rows
 
   selected_idx=0
-  for i in "${!ids[@]}"; do
-    if [ "${ids[$i]}" = "$current_id" ]; then
+  for i in "${!row_kind[@]}"; do
+    if [ "${row_kind[$i]}" = "W" ] && [ "${row_ws_id[$i]}" = "$current_id" ]; then
       selected_idx=$i; break
     fi
   done
@@ -201,9 +342,9 @@ inner() {
     IFS= read -rsn1 key
     [ $? -ne 0 ] && exit 0
 
-    # Enter — switch to highlighted workspace
+    # Enter — dispatch on the highlighted row (workspace vs orchestrator)
     if [ -z "$key" ]; then
-      switch_to "${ids[$selected_idx]}"
+      activate_row "$selected_idx"
       exit 0
     fi
 
@@ -218,13 +359,13 @@ inner() {
           if [ "$key4" = "1" ]; then
             read -rsn3 -t 0.01 key5 2>/dev/null
             case "$key5" in
-              ";2A") move_workspace selected_idx "up"   "$selected_idx" ;;
-              ";2B") move_workspace selected_idx "down" "$selected_idx" ;;
+              ";2A") move_selected "up" ;;
+              ";2B") move_selected "down" ;;
             esac
           elif [ "$key4" = "A" ]; then
-            move_workspace selected_idx "up"   "$selected_idx"
+            move_selected "up"
           elif [ "$key4" = "B" ]; then
-            move_workspace selected_idx "down" "$selected_idx"
+            move_selected "down"
           fi
         fi
         continue
@@ -235,17 +376,17 @@ inner() {
         if [ "$key3" = "1" ]; then
           read -rsn3 -t 0.01 key4 2>/dev/null
           case "$key4" in
-            ";2A") move_workspace selected_idx "up"   "$selected_idx" ;;
-            ";2B") move_workspace selected_idx "down" "$selected_idx" ;;
+            ";2A") move_selected "up" ;;
+            ";2B") move_selected "down" ;;
           esac
         elif [ "$key3" = "A" ]; then
           if [ "$selected_idx" -gt 0 ]; then
             selected_idx=$((selected_idx - 1))
           else
-            selected_idx=$((${#labels[@]} - 1))
+            selected_idx=$(( ${#row_kind[@]} - 1 ))
           fi
         elif [ "$key3" = "B" ]; then
-          if [ "$selected_idx" -lt $((${#labels[@]} - 1)) ]; then
+          if [ "$selected_idx" -lt $((${#row_kind[@]} - 1)) ]; then
             selected_idx=$((selected_idx + 1))
           else
             selected_idx=0
@@ -269,49 +410,49 @@ inner() {
         exit 0
         ;;
       j)
-        if [ "$selected_idx" -lt $((${#labels[@]} - 1)) ]; then
+        if [ "$selected_idx" -lt $((${#row_kind[@]} - 1)) ]; then
           selected_idx=$((selected_idx + 1))
         else
           selected_idx=0
         fi
         ;;
       J)
-        move_workspace selected_idx "down" "$selected_idx"
+        move_selected "down"
         ;;
       k)
         if [ "$selected_idx" -gt 0 ]; then
           selected_idx=$((selected_idx - 1))
         else
-          selected_idx=$((${#labels[@]} - 1))
+          selected_idx=$(( ${#row_kind[@]} - 1 ))
         fi
         ;;
       K)
-        move_workspace selected_idx "up" "$selected_idx"
+        move_selected "up"
         ;;
       q)
         exit 0
         ;;
       *)
         if [[ -n "${SLOT_MAP[$key]+_}" ]]; then
-          move_to_slot selected_idx "${SLOT_MAP[$key]}" "$selected_idx"
+          slot_selected "${SLOT_MAP[$key]}"
         fi
         ;;
     esac
   done
 }
 
-# Non-interactive smoke test: print the ordered list (id, label, current marker).
+# Non-interactive smoke test: print the tree (workspaces + orchestrators).
 if [ "${1:-}" = "--list" ]; then
-  mapfile -t rows < <(get_ordered_workspaces)
   current_id=$(detect_current_id)
-  i=1
-  for row in "${rows[@]}"; do
-    id="${row%%$'\t'*}"
-    label="${row#*$'\t'}"
-    mark=""
-    [ "$id" = "$current_id" ] && mark=" *"
-    printf '%s: %s\t(%s)%s\n' "$i" "$label" "$id" "$mark"
-    i=$((i + 1))
+  load_rows
+  for r in "${!row_kind[@]}"; do
+    if [ "${row_kind[$r]}" = "W" ]; then
+      mark=""
+      [ "${row_ws_id[$r]}" = "$current_id" ] && mark=" *"
+      printf '%s: %s\t(%s)%s\n' "${row_number[$r]}" "${row_label[$r]}" "${row_ws_id[$r]}" "$mark"
+    else
+      printf '   ● %s  %s  %s\n' "${row_count[$r]}" "${row_hhmm[$r]}" "${row_title[$r]}"
+    fi
   done
   exit 0
 fi
