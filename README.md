@@ -85,14 +85,14 @@ the tmux popup except `o` (open in new terminal window), which herdr does not
 need — `M-E` already breaks the current pane out to a new Ghostty window.
 
 The popup shows a tree: each workspace is a project row, and its live
-orchestrator sessions are indented underneath with the newest turn title first
-and a right-aligned `●N` worker-count badge (omitted when the count is zero).
+orchestrator sessions are dimmed, display-only rows indented underneath with
+the newest turn title first. A `◐N` worker-count indicator precedes each title;
+when the count is zero, the indicator is omitted and the title stays aligned.
 Rows adapt to the actual popup width, truncating titles only when needed, and
-scroll to keep the selected row visible. Both row kinds are selectable: `Enter`
-on a workspace focuses it, `Enter` on an orchestrator focuses the workspace and
-then its pane (a dead pane leaves the workspace focused). Order keys (`J`/`K`,
-shifts, slot numbers) stay keyed by workspace and move the orchestrator rows
-with their workspace.
+scroll to keep the selected workspace and its children visible when possible.
+Up/down or `j`/`k` select only workspaces, and `Enter` focuses the selected
+workspace. Order keys (`J`/`K`, shifts, slot numbers) stay keyed by workspace
+and move the orchestrator rows with their workspace.
 
 The tree is fed by `pia-sessions` (one TSV row per live orchestrator session),
 resolved from `PATH`, then `$PIA_BIN_DIR`, then

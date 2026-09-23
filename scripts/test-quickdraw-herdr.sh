@@ -2,10 +2,9 @@
 # Deterministic smoke test for scripts/quickdraw-herdr.sh.
 #
 # Stubs herdr (via HERDR_BIN_PATH) and pia-sessions (PATH / PIA_BIN_DIR / HOME
-# fallbacks) with fixed fixtures, then asserts the exact `--list` tree, the
-# workspace order read from a temp quickdraw-order file, the flat fallback when
-# pia-sessions fails or is missing, Enter dispatch argv, and that reordering a
-# workspace carries its orchestrator children with it.
+# fallbacks) with fixed fixtures, then asserts the `--list` tree and width,
+# workspace-only selection, the flat fallback, Enter dispatch, and workspace
+# reordering with orchestrator children kept in their blocks.
 #
 # Run: scripts/test-quickdraw-herdr.sh
 set -u
@@ -21,7 +20,13 @@ pass=0
 fail=0
 check() { # name expected_file actual_file
   local name=$1
-  if diff -u "$2" "$3" > "$TMP/diff"; then
+  python3 - "$3" "$TMP/actual-stripped" <<'PY'
+import re
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+open(sys.argv[2], "w", encoding="utf-8").write(re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text))
+PY
+  if diff -u "$2" "$TMP/actual-stripped" > "$TMP/diff"; then
     echo "ok - $name"
     pass=$((pass + 1))
   else
@@ -43,7 +48,10 @@ assert_width() { # name terminal_width output_file
   if python3 - "$2" "$3" <<'PY'
 import sys
 width = int(sys.argv[1])
-for number, line in enumerate(open(sys.argv[2], encoding="utf-8").read().splitlines(), 1):
+import re
+text = open(sys.argv[2], encoding="utf-8").read()
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+for number, line in enumerate(text.splitlines(), 1):
     if len(line) > width:
         print(f"line {number} is {len(line)} characters (limit {width}): {line!r}")
         sys.exit(1)
@@ -157,28 +165,41 @@ PY
 # --- 1. tree via pia-sessions on PATH --------------------------------------
 {
   printf '> 1: threads-harness        *\n'
-  printf '    Resume worker spawn r… ●3\n'
-  printf '    A very long orchestrator…\n'
+  printf '    ◐3 Resume worker spawn r…\n'
+  printf '       A very long orchestra…\n'
   printf '  2: quickdraw\n'
-  printf '    Fix order file         ●1\n'
-  printf '    Deferred pane session  ●2\n'
+  printf '    ◐1 Fix order file\n'
+  printf '    ◐2 Deferred pane session\n'
 } > "$TMP/expected-tree"
 
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
-check "tree: title first, count badge right-aligned, zero count omitted" "$TMP/expected-tree" "$TMP/out"
-if grep -qF '●0' "$TMP/out" || grep -qF '12:41' "$TMP/out"; then
-  echo "FAIL - row: count zero has no badge and start time is omitted"
-  fail=$((fail + 1))
-else
-  echo "ok - row: count zero has no badge and start time is omitted"
+check "tree: indicator precedes title and zero-count title stays aligned" "$TMP/expected-tree" "$TMP/out"
+if python3 - "$TMP/out" <<'PY'
+import re
+import sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+raw_lines = raw.splitlines()
+lines = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).splitlines()
+assert lines[1].startswith("    ◐3 "), f"indicator must precede title: {lines[1]!r}"
+assert lines[2].startswith("       A "), f"zero-count row must reserve the indicator slot: {lines[2]!r}"
+assert lines[1].index("Resume") == lines[2].index("A very"), "titles are not aligned"
+assert "◐0" not in raw and "●0" not in raw, "zero count must have no dot or number"
+assert "12:41" not in raw, "session time must stay omitted"
+for index in (0, 3):
+    assert not raw_lines[index].startswith("\x1b[2m"), f"workspace row {index} must keep its current weight"
+for index in (1, 2, 4, 5):
+    assert raw_lines[index].startswith("\x1b[2m") and raw_lines[index].endswith("\x1b[0m"), f"session row {index} is not dimmed"
+PY
+then
+  echo "ok - row: zero count has no indicator, titles align, session rows are dim"
   pass=$((pass + 1))
+else
+  echo "FAIL - row: count alignment and dim styling"
+  fail=$((fail + 1))
 fi
-run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" COLUMNS=20 "$QUICKDRAW" --list
-assert_width "width: ignores unverified COLUMNS and falls back to 29" 29 "$TMP/out"
-run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
-assert_width "width: all rows fit 29 columns" 29 "$TMP/out"
-run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" COLUMNS=57 "$QUICKDRAW" --list
-assert_width "width: ignores unverified COLUMNS and falls back to 29" 29 "$TMP/out"
+
+# The fallback geometry is 29 without a controlling PTY; actual PTY widths are
+# checked below, including every width from 20 through 80 columns.
 
 # A real controlling PTY proves stale inherited geometry is ignored. The
 # instrumented wrapper logs competing sources, then renders the actual script.
@@ -210,7 +231,10 @@ expected = [
 for item in expected:
     if item not in measurements:
         raise SystemExit(f"missing PTY measurement {item!r}:\\n{measurements}")
-for number, line in enumerate(open(render_path, encoding="utf-8").read().splitlines(), 1):
+import re
+render = open(render_path, encoding="utf-8").read()
+render = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", render)
+for number, line in enumerate(render.splitlines(), 1):
     if len(line) > 29:
         raise SystemExit(f"rendered PTY line {number} is {len(line)} chars (> 29): {line!r}")
 PY
@@ -220,6 +244,30 @@ then
   pass=$((pass + 1))
 else
   echo "FAIL - PTY: popup dimensions must come from its own terminal"
+  fail=$((fail + 1))
+fi
+
+width_failed=0
+for width in $(seq 20 80); do
+  run_pty "$TMP/width-$width" 12 "$width" 120 40 "$QUICKDRAW" --list || width_failed=1
+done
+if [ "$width_failed" -eq 0 ] && python3 - "$TMP" <<'PY'
+import re
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for width in range(20, 81):
+    text = (root / f"width-{width}").read_text(encoding="utf-8")
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    for number, line in enumerate(text.splitlines(), 1):
+        if len(line) > width:
+            raise SystemExit(f"width {width}, line {number}: {len(line)} chars: {line!r}")
+PY
+then
+  echo "ok - width: every PTY width from 20 through 80 fits by character count"
+  pass=$((pass + 1))
+else
+  echo "FAIL - width: a rendered line exceeded its PTY width"
   fail=$((fail + 1))
 fi
 # Restore the standard-width render for the path-resolution cases below.
@@ -249,20 +297,35 @@ cp "$TMP/bin/pia-sessions" "$HOME/.pi/agent-astra/bin/pia-sessions"
 run "$TMP/out" env PATH="$SAFE_PATH" "$QUICKDRAW" --list
 check "resolve: \$HOME/.pi/agent-astra/bin/pia-sessions" "$TMP/expected-tree" "$TMP/out"
 
-# --- 6. Enter dispatch argv -------------------------------------------------
+# --- 6. workspace-only navigation and Enter dispatch -----------------------
 : > "$STUB_LOG"
-printf 'jjjj\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
-check_text "enter: orchestrator row focuses workspace then pane" \
-  $'workspace focus wH\npane focus wH:p3\n' "$(cat "$STUB_LOG")"
+printf '\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+check_text "enter: initial selection focuses workspace wG" \
+  $'workspace focus wG\n' "$(cat "$STUB_LOG")"
 
 : > "$STUB_LOG"
-printf 'jjj\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
-check_text "enter: workspace row focuses workspace only" \
+printf 'j\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+check_text "enter: j skips child rows and focuses workspace wH only" \
   $'workspace focus wH\n' "$(cat "$STUB_LOG")"
 
 : > "$STUB_LOG"
-printf 'jjjjj\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
-check_text "enter: orchestrator row without a pane focuses workspace only" \
+printf 'jj\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+check_text "enter: second j wraps to workspace wG" \
+  $'workspace focus wG\n' "$(cat "$STUB_LOG")"
+
+: > "$STUB_LOG"
+printf 'k\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+check_text "enter: k wraps to workspace wH, never a child" \
+  $'workspace focus wH\n' "$(cat "$STUB_LOG")"
+
+: > "$STUB_LOG"
+printf '\033[B\n' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+check_text "enter: Down skips child rows and focuses workspace wH" \
+  $'workspace focus wH\n' "$(cat "$STUB_LOG")"
+
+: > "$STUB_LOG"
+printf '2' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+check_text "number hotkey: workspace 2 still focuses wH" \
   $'workspace focus wH\n' "$(cat "$STUB_LOG")"
 
 # --- 7. moving a workspace carries its children ------------------------------
@@ -273,44 +336,66 @@ check_text "move: J on first workspace saves new order" \
 
 {
   printf '  1: quickdraw\n'
-  printf '    Fix order file         ●1\n'
-  printf '    Deferred pane session  ●2\n'
+  printf '    ◐1 Fix order file\n'
+  printf '    ◐2 Deferred pane session\n'
   printf '> 2: threads-harness        *\n'
-  printf '    Resume worker spawn r… ●3\n'
-  printf '    A very long orchestrator…\n'
+  printf '    ◐3 Resume worker spawn r…\n'
+  printf '       A very long orchestra…\n'
 } > "$TMP/expected-moved"
 
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
 check "move: children stay under their workspace" "$TMP/expected-moved" "$TMP/out"
 
-# --- 8. popup frame renders the selected row --------------------------------
+# --- 8. navigation highlights workspace rows only --------------------------
 printf 'threads-harness\nquickdraw\n' > "$ORDER_FILE"
 printf 'jq' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
-if grep -qF '>   Resume worker spawn r… ●3' "$TMP/out" \
-   && grep -qF '    Deferred pane session  ●2' "$TMP/out" \
-   && grep -qF '1: threads-harness' "$TMP/out"; then
-  echo "ok - popup: selected child row, indented sibling row"
+if python3 - "$TMP/out" <<'PY'
+import re
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+selected = [line for line in text.splitlines() if line.startswith("> ")]
+assert len(selected) == 2, f"expected initial and post-j workspace selections: {selected!r}"
+assert selected[0].startswith("> 1: threads-harness"), selected[0]
+assert selected[1].startswith("> 2: quickdraw"), selected[1]
+PY
+then
+  echo "ok - j: selection skips children and highlights only workspace rows"
   pass=$((pass + 1))
 else
-  echo "FAIL - popup: selected child row, indented sibling row"
+  echo "FAIL - j: selection must skip children and highlight only workspace rows"
   fail=$((fail + 1))
 fi
 
 printf '\033[Bq' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
-if grep -qF '>   Resume worker spawn r… ●3' "$TMP/out"; then
-  echo "ok - arrows: Down selects the next child row"
+if python3 - "$TMP/out" <<'PY'
+import re
+import sys
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", open(sys.argv[1], encoding="utf-8").read())
+selected = [line for line in text.splitlines() if line.startswith("> ")]
+assert len(selected) == 2 and selected[-1].startswith("> 2: quickdraw"), selected
+PY
+then
+  echo "ok - arrows: Down skips child rows and selects the next workspace"
   pass=$((pass + 1))
 else
-  echo "FAIL - arrows: Down selects the next child row"
+  echo "FAIL - arrows: Down must skip child rows"
   fail=$((fail + 1))
 fi
 
 printf '\033[Aq' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
-if grep -qF '>   Deferred pane session  ●2' "$TMP/out"; then
-  echo "ok - arrows: Up wraps to the last child row"
+if python3 - "$TMP/out" <<'PY'
+import re
+import sys
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", open(sys.argv[1], encoding="utf-8").read())
+selected = [line for line in text.splitlines() if line.startswith("> ")]
+assert len(selected) == 2 and selected[-1].startswith("> 2: quickdraw"), selected
+PY
+then
+  echo "ok - arrows: Up wraps among workspace rows only"
   pass=$((pass + 1))
 else
-  echo "FAIL - arrows: Up wraps to the last child row"
+  echo "FAIL - arrows: Up must wrap among workspace rows only"
   fail=$((fail + 1))
 fi
 
@@ -324,18 +409,23 @@ run_pty "$TMP/out" 6 29 120 40 "$QUICKDRAW" --list
 unset HERDR_ACTIVE_WORKSPACE_ID
 assert_width "scroll: viewport rows fit 29 columns" 29 "$TMP/out"
 if python3 - "$TMP/out" <<'PY'
+import re
 import sys
-lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+text = open(sys.argv[1], encoding="utf-8").read()
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+lines = text.splitlines()
 assert len(lines) == 5, f"expected 5 viewport rows, got {len(lines)}"
 assert lines[0].endswith("↑"), f"missing above marker: {lines[0]!r}"
-assert lines[-1].endswith("↓"), f"missing below marker: {lines[-1]!r}"
-assert any(line.startswith("> 2: quickdraw") for line in lines), "selected workspace not visible"
+selected = next((i for i, line in enumerate(lines) if line.startswith("> 2: quickdraw")), None)
+assert selected is not None, f"selected workspace not visible: {lines!r}"
+assert lines[selected + 1].startswith("    ◐1 Fix order file"), f"first child not kept visible: {lines[selected + 1]!r}"
+assert lines[selected + 2].startswith("    ◐2 Deferred pane session"), f"second child not kept visible: {lines[selected + 2]!r}"
 PY
 then
-  echo "ok - scroll: selected row stays visible with above/below markers"
+  echo "ok - scroll: selected workspace and its children stay visible"
   pass=$((pass + 1))
 else
-  echo "FAIL - scroll: selected row stays visible with above/below markers"
+  echo "FAIL - scroll: selected workspace and its children stay visible"
   sed 's/^/    /' "$TMP/out"
   fail=$((fail + 1))
 fi

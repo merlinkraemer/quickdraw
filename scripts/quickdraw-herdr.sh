@@ -1,8 +1,8 @@
 #!/bin/bash
 # quickdraw for herdr — herdr port of scripts/quickdraw.sh (the tmux M-e switcher).
 # Lists herdr workspaces (tmux session ≈ herdr workspace) as a tree: each workspace
-# is a selectable project row, and the live orchestrator sessions of that workspace
-# (from pia-sessions) are indented under it with a title and trailing count badge.
+# is selectable, while the live orchestrator sessions of that workspace (from
+# pia-sessions) are dimmed, display-only rows indented underneath.
 # Bound via [[keys.command]] type="popup" in ~/.config/herdr/config.toml.
 # Debug/smoke test: quickdraw-herdr.sh --list
 # Only re-exec if NOT already in bash 5+ (avoid infinite loop)
@@ -216,10 +216,22 @@ load_rows() {
       done <<< "${orcs[$id]}"
     fi
   done < <(get_ordered_workspaces)
+
+  indicator_width=0
+  local i normalized count_width
+  for i in "${!row_kind[@]}"; do
+    [ "${row_kind[$i]}" = O ] || continue
+    normalized=${row_count[$i]:-0}
+    while [[ "$normalized" == 0* && ${#normalized} -gt 1 ]]; do normalized=${normalized#0}; done
+    if [ -n "$normalized" ] && [ "$normalized" != 0 ]; then
+      count_width=$((${#row_count[$i]} + 1))
+      [ "$count_width" -gt "$indicator_width" ] && indicator_width=$count_width
+    fi
+  done
 }
 
 # Formats one row within its terminal-cell budget. The optional scroll marker is
-# kept in a reserved final column so it never clips a title or count badge.
+# kept in a reserved final column so it never clips a title or count indicator.
 render_row() {
   local index=$1 current_id=$2 selected=$3 scroll_marker=$4
   local prefix="  " row_width=$POPUP_WIDTH marker_width=${#4}
@@ -249,34 +261,40 @@ render_row() {
     fi
   else
     local child_width=$((body_width - 2)) title="${row_title[$index]}"
-    local count="${row_count[$index]:-0}" badge="" normalized
+    local count="${row_count[$index]:-0}" indicator="" normalized slot_width max_slot padding title_room
     normalized=$count
     [ "$child_width" -lt 0 ] && child_width=0
     while [[ "$normalized" == 0* && ${#normalized} -gt 1 ]]; do normalized=${normalized#0}; done
     if [ -n "$normalized" ] && [ "$normalized" != 0 ]; then
-      badge="●${count}"
-      if [ "${#badge}" -gt "$child_width" ]; then
-        if [ "$child_width" -eq 1 ]; then
-          badge="●"
-        elif [ "$child_width" -gt 1 ]; then
-          badge="●${count:0:$((child_width - 2))}…"
-        else
-          badge=""
-        fi
+      indicator="◐${count}"
+    fi
+
+    max_slot=$((child_width - 1))
+    [ "$max_slot" -lt 0 ] && max_slot=0
+    slot_width=$indicator_width
+    [ "$slot_width" -gt "$max_slot" ] && slot_width=$max_slot
+    if [ "${#indicator}" -gt "$slot_width" ]; then
+      if [ "$slot_width" -eq 1 ]; then
+        indicator="◐"
+      elif [ "$slot_width" -gt 1 ]; then
+        indicator="◐${count:0:$((slot_width - 2))}…"
+      else
+        indicator=""
       fi
     fi
 
-    if [ -n "$badge" ]; then
-      local title_room=$((child_width - ${#badge} - 1))
-      [ "$title_room" -lt 0 ] && title_room=0
-      title=$(truncate_text "$title" "$title_room")
-      local padding=$((child_width - ${#title} - ${#badge}))
-      [ "$padding" -lt 0 ] && padding=0
-      printf -v body '  %s%*s%s' "$title" "$padding" '' "$badge"
+    padding=$((slot_width - ${#indicator}))
+    [ "$padding" -lt 0 ] && padding=0
+    title_room=$((child_width - slot_width))
+    if [ "$slot_width" -gt 0 ]; then
+      title_room=$((title_room - 1))
+      printf -v body '  %s%*s ' "$indicator" "$padding" ''
     else
-      title=$(truncate_text "$title" "$child_width")
-      body="  ${title}"
+      body="  "
     fi
+    [ "$title_room" -lt 0 ] && title_room=0
+    title=$(truncate_text "$title" "$title_room")
+    body+="$title"
   fi
 
   line+="$body$scroll_marker"
@@ -286,12 +304,31 @@ render_row() {
 select_current_row() {
   selected_idx=0
   local i
-  for i in "${!row_kind[@]}"; do
-    if [ "${row_kind[$i]}" = W ] && [ "${row_ws_id[$i]}" = "$current_id" ]; then
+  for i in "${!ids[@]}"; do
+    if [ "${ids[$i]}" = "$current_id" ]; then
       selected_idx=$i
       break
     fi
   done
+}
+
+# Move selection among workspaces only; orchestrator rows are display-only.
+step_selection() {
+  local direction=$1 last=$((${#ids[@]} - 1))
+  [ "$last" -ge 0 ] || return 0
+  if [ "$direction" = up ]; then
+    if [ "$selected_idx" -gt 0 ]; then
+      selected_idx=$((selected_idx - 1))
+    else
+      selected_idx=$last
+    fi
+  else
+    if [ "$selected_idx" -lt "$last" ]; then
+      selected_idx=$((selected_idx + 1))
+    else
+      selected_idx=0
+    fi
+  fi
 }
 
 # Draw the current viewport. One PTY row is reserved by the clear-line/header
@@ -307,10 +344,25 @@ render_view() {
   visible=$((height - 1))
   [ "$visible" -lt 1 ] && visible=1
 
-  if [ "$selected_idx" -lt "$viewport_start" ]; then
-    viewport_start=$selected_idx
-  elif [ "$selected_idx" -ge $((viewport_start + visible)) ]; then
-    viewport_start=$((selected_idx - visible + 1))
+  local selected_row selected_end=$total i
+  selected_row=$(workspace_row_index "$selected_idx")
+  for ((i = selected_row + 1; i < total; i++)); do
+    if [ "${row_kind[$i]}" = W ]; then
+      selected_end=$i
+      break
+    fi
+  done
+
+  if [ "$((selected_end - selected_row))" -le "$visible" ]; then
+    if [ "$selected_row" -lt "$viewport_start" ]; then
+      viewport_start=$selected_row
+    elif [ "$selected_end" -gt $((viewport_start + visible)) ]; then
+      viewport_start=$((selected_end - visible))
+    fi
+  else
+    # If the selected workspace has more children than fit, pin it to the top
+    # so as many of its display-only rows as possible remain visible beneath it.
+    viewport_start=$selected_row
   fi
   [ "$viewport_start" -lt 0 ] && viewport_start=0
 
@@ -323,7 +375,9 @@ render_view() {
 
   for ((i = viewport_start; i < end; i++)); do
     selected=false
-    [ "$i" -eq "$selected_idx" ] && selected=true
+    if [ "${row_kind[$i]}" = W ] && [ "${row_ws_idx[$i]}" = "$selected_idx" ]; then
+      selected=true
+    fi
     marker=""
     if [ "$i" -eq "$viewport_start" ] && [ "$viewport_start" -gt 0 ]; then marker="↑"; fi
     if [ "$i" -eq $((end - 1)) ] && [ "$end" -lt "$total" ]; then
@@ -331,6 +385,9 @@ render_view() {
     fi
     local line
     line=$(render_row "$i" "$current_id" "$selected" "$marker")
+    if [ "${row_kind[$i]}" = O ]; then
+      line=$'\033[2m'"$line"$'\033[0m'
+    fi
     if [ "$interactive" = true ]; then
       output+="$line"$'\033[K\n'
     else
@@ -361,43 +418,26 @@ workspace_row_index() {
   printf '0\n'
 }
 
-# Moves the selected row's whole workspace block up/down; the selection follows the block.
+# Moves the selected workspace's whole block up/down; selection follows the block.
 move_selected() {
-  local direction=$1
-  local ws_i="${row_ws_idx[$selected_idx]}"
-  local offset=$(( selected_idx - $(workspace_row_index "$ws_i") ))
-  local new_i=$ws_i
-  move_workspace new_i "$direction" "$ws_i" || return 0
+  local direction=$1 new_i=$selected_idx
+  move_workspace new_i "$direction" "$selected_idx" || return 0
   load_rows
-  local base
-  base=$(workspace_row_index "$new_i")
-  selected_idx=$((base + offset))
-  [ "$selected_idx" -ge "${#row_kind[@]}" ] && selected_idx=$(( ${#row_kind[@]} - 1 ))
+  selected_idx=$new_i
 }
 
-# Pins the selected row's workspace block to a slot (i3-style).
+# Pins the selected workspace block to a slot (i3-style).
 slot_selected() {
-  local slot=$1
-  local ws_i="${row_ws_idx[$selected_idx]}"
-  local offset=$(( selected_idx - $(workspace_row_index "$ws_i") ))
-  local new_i=$ws_i
-  move_to_slot new_i "$slot" "$ws_i" || return 0
+  local slot=$1 new_i=$selected_idx
+  move_to_slot new_i "$slot" "$selected_idx" || return 0
   load_rows
-  local base
-  base=$(workspace_row_index "$new_i")
-  selected_idx=$((base + offset))
-  [ "$selected_idx" -ge "${#row_kind[@]}" ] && selected_idx=$(( ${#row_kind[@]} - 1 ))
+  selected_idx=$new_i
 }
 
-# Enter dispatch: workspace rows focus the workspace; orchestrator rows focus the
-# workspace first, then the pane (if the pane is gone the workspace stays focused).
-activate_row() {
-  local i=$1
-  switch_to "${row_ws_id[$i]}"
-  [ "${row_kind[$i]}" = "O" ] || return 0
-  local pane="${row_pane[$i]}"
-  [ -n "$pane" ] && [ "$pane" != "-" ] && "$HERDR" pane focus "$pane" >/dev/null 2>&1
-  return 0
+# Enter always focuses the selected workspace, including the current workspace.
+activate_workspace() {
+  local target_id="${ids[$1]}"
+  [ -n "$target_id" ] && "$HERDR" workspace focus "$target_id" >/dev/null 2>&1
 }
 
 # Move the selected workspace up/down in the list.
@@ -487,9 +527,9 @@ inner() {
     IFS= read -rsn1 key
     [ $? -ne 0 ] && exit 0
 
-    # Enter — dispatch on the highlighted row (workspace vs orchestrator)
+    # Enter always focuses the selected workspace.
     if [ -z "$key" ]; then
-      activate_row "$selected_idx"
+      activate_workspace "$selected_idx"
       exit 0
     fi
 
@@ -525,17 +565,9 @@ inner() {
             ";2B") move_selected "down" ;;
           esac
         elif [ "$key3" = "A" ]; then
-          if [ "$selected_idx" -gt 0 ]; then
-            selected_idx=$((selected_idx - 1))
-          else
-            selected_idx=$(( ${#row_kind[@]} - 1 ))
-          fi
+          step_selection up
         elif [ "$key3" = "B" ]; then
-          if [ "$selected_idx" -lt $((${#row_kind[@]} - 1)) ]; then
-            selected_idx=$((selected_idx + 1))
-          else
-            selected_idx=0
-          fi
+          step_selection down
         fi
         continue
 
@@ -555,21 +587,13 @@ inner() {
         exit 0
         ;;
       j)
-        if [ "$selected_idx" -lt $((${#row_kind[@]} - 1)) ]; then
-          selected_idx=$((selected_idx + 1))
-        else
-          selected_idx=0
-        fi
+        step_selection down
         ;;
       J)
         move_selected "down"
         ;;
       k)
-        if [ "$selected_idx" -gt 0 ]; then
-          selected_idx=$((selected_idx - 1))
-        else
-          selected_idx=$(( ${#row_kind[@]} - 1 ))
-        fi
+        step_selection up
         ;;
       K)
         move_selected "up"
