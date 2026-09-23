@@ -18,27 +18,57 @@ set -u
 HERDR="${HERDR_BIN_PATH:-herdr}"
 ORDER_FILE="$HOME/.config/herdr/quickdraw-order"
 
-# COLUMNS is set by the popup PTY when available; tput covers shells that do
-# not export it. The fallback is the old popup's 29-column interior.
-get_terminal_width() {
-  local width="${COLUMNS:-}"
-  if [[ ! "$width" =~ ^[0-9]+$ ]] || [ "$width" -lt 1 ]; then
-    width=$(tput cols 2>/dev/null || true)
+# The popup inherits the launching shell's environment, so COLUMNS/LINES can
+# describe a different terminal. Prefer the popup's controlling PTY and only
+# accept inherited dimensions when they agree with that measurement. The
+# fallback is deliberately conservative: the old popup's 29-column interior.
+refresh_terminal_size() {
+  local tty_size="" rows="" cols="" width="" height="" tput_size=""
+  local inherited_cols="${COLUMNS:-}" inherited_rows="${LINES:-}"
+
+  tty_size=$(stty size < /dev/tty 2>/dev/null || true)
+  if [ -n "$tty_size" ]; then
+    read -r rows cols <<< "$tty_size"
   fi
-  if [[ ! "$width" =~ ^[0-9]+$ ]] || [ "$width" -lt 1 ]; then width=29; fi
-  printf '%s\n' "$width"
+
+  if [[ ! "$cols" =~ ^[0-9]+$ ]] || [ "$cols" -lt 1 ]; then
+    # Clear inherited geometry; command substitution can make tput fall back
+    # to terminfo's default (often 80), so only trust conservative answers.
+    tput_size=$(env -u COLUMNS -u LINES tput cols < /dev/tty 2>/dev/null || true)
+    if [[ "$tput_size" =~ ^[0-9]+$ ]] && [ "$tput_size" -gt 0 ] && [ "$tput_size" -le 29 ]; then
+      cols=$tput_size
+    fi
+  fi
+  if [[ ! "$rows" =~ ^[0-9]+$ ]] || [ "$rows" -lt 1 ]; then
+    tput_size=$(env -u COLUMNS -u LINES tput lines < /dev/tty 2>/dev/null || true)
+    if [[ "$tput_size" =~ ^[0-9]+$ ]] && [ "$tput_size" -gt 0 ] && [ "$tput_size" -le 12 ]; then
+      rows=$tput_size
+    fi
+  fi
+
+  if [[ "$cols" =~ ^[0-9]+$ ]] && [ "$cols" -gt 0 ]; then
+    width=$cols
+    if [[ "$inherited_cols" =~ ^[0-9]+$ ]] && [ "$inherited_cols" -eq "$cols" ]; then
+      width=$inherited_cols
+    fi
+  else
+    width=29
+  fi
+  if [[ "$rows" =~ ^[0-9]+$ ]] && [ "$rows" -gt 0 ]; then
+    height=$rows
+    if [[ "$inherited_rows" =~ ^[0-9]+$ ]] && [ "$inherited_rows" -eq "$rows" ]; then
+      height=$inherited_rows
+    fi
+  else
+    height=12
+  fi
+
+  POPUP_WIDTH=$width
+  POPUP_HEIGHT=$height
 }
 
-get_terminal_height() {
-  local height="${LINES:-}"
-  if [[ ! "$height" =~ ^[0-9]+$ ]] || [ "$height" -lt 1 ]; then
-    height=$(tput lines 2>/dev/null || true)
-  fi
-  if [[ ! "$height" =~ ^[0-9]+$ ]] || [ "$height" -lt 1 ]; then height=12; fi
-  printf '%s\n' "$height"
-}
-
-POPUP_WIDTH=$(get_terminal_width)
+POPUP_WIDTH=29
+POPUP_HEIGHT=12
 viewport_start=0
 
 # Resolves the pia-sessions CLI: PATH, then $PIA_BIN_DIR, then ~/.pi/agent-astra/bin.
@@ -271,8 +301,9 @@ render_view() {
   local total=${#row_kind[@]}
   [ "$total" -gt 0 ] || return 0
 
+  refresh_terminal_size
   local height visible
-  height=$(get_terminal_height)
+  height=$POPUP_HEIGHT
   visible=$((height - 1))
   [ "$visible" -lt 1 ] && visible=1
 

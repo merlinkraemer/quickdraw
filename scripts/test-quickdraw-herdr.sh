@@ -60,7 +60,7 @@ PY
 # --- fixtures ---------------------------------------------------------------
 export HOME="$TMP/home"
 mkdir -p "$HOME/.config/herdr" "$TMP/bin" "$TMP/pia-bin"
-unset PIA_BIN_DIR STUB_SESSIONS_FAIL
+unset PIA_BIN_DIR STUB_SESSIONS_FAIL HERDR_WORKSPACE_ID HERDR_ACTIVE_WORKSPACE_ID
 
 ORDER_FILE="$HOME/.config/herdr/quickdraw-order"
 printf 'threads-harness\nquickdraw\n' > "$ORDER_FILE"
@@ -108,6 +108,51 @@ run() { # env-prefixed command with the popup-friendly env; stdout -> "$1"
   local out=$1; shift
   env -u HERDR_WORKSPACE_ID -u HERDR_ACTIVE_WORKSPACE_ID TERM=xterm COLUMNS=29 LINES=12 "$@" > "$out" 2>"$TMP/stderr"
 }
+run_pty() { # output rows cols inherited_columns inherited_lines command [args...]
+  local output=$1 rows=$2 cols=$3 columns=$4 lines=$5
+  shift 5
+  python3 - "$output" "$rows" "$cols" "$columns" "$lines" "$TMP/bin:$SAFE_PATH" "$@" <<'PY'
+import fcntl
+import os
+import pty
+import select
+import struct
+import sys
+import termios
+import time
+
+output_path, rows, cols, columns, lines, path = sys.argv[1:7]
+command = sys.argv[7:]
+pid, master = pty.fork()
+if pid == 0:
+    fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", int(rows), int(cols), 0, 0))
+    env = os.environ.copy()
+    env.update({"COLUMNS": columns, "LINES": lines, "TERM": "xterm", "PATH": path})
+    os.execvpe(command[0], command, env)
+
+output = bytearray()
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    ready, _, _ = select.select([master], [], [], 0.5)
+    if not ready:
+        continue
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    output.extend(chunk)
+else:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+    raise SystemExit("PTY command timed out")
+_, status = os.waitpid(pid, 0)
+if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+    raise SystemExit(f"PTY command exited with wait status {status}")
+open(output_path, "wb").write(output)
+PY
+}
 
 # --- 1. tree via pia-sessions on PATH --------------------------------------
 {
@@ -129,11 +174,54 @@ else
   pass=$((pass + 1))
 fi
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" COLUMNS=20 "$QUICKDRAW" --list
-assert_width "width: all rows fit 20 columns" 20 "$TMP/out"
+assert_width "width: ignores unverified COLUMNS and falls back to 29" 29 "$TMP/out"
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
 assert_width "width: all rows fit 29 columns" 29 "$TMP/out"
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" COLUMNS=57 "$QUICKDRAW" --list
-assert_width "width: all rows fit 57 columns" 57 "$TMP/out"
+assert_width "width: ignores unverified COLUMNS and falls back to 29" 29 "$TMP/out"
+
+# A real controlling PTY proves stale inherited geometry is ignored. The
+# instrumented wrapper logs competing sources, then renders the actual script.
+cat > "$TMP/pty-probe" <<'PROBE'
+#!/bin/bash
+{
+  printf 'COLUMNS=%s\n' "${COLUMNS-}"
+  printf 'tput cols=%s\n' "$(tput cols 2>/dev/null || true)"
+  printf 'stty size < /dev/tty=%s\n' "$(stty size </dev/tty 2>/dev/null || true)"
+  printf 'tput cols 2>/dev/tty=%s\n' "$(tput cols 2>/dev/tty 2>/dev/null || true)"
+  printf 'tput cols < /dev/tty with COLUMNS unset=%s\n' "$(env -u COLUMNS -u LINES tput cols </dev/tty 2>/dev/null || true)"
+} >> "$PTY_MEASUREMENTS"
+exec "$QUICKDRAW" --list
+PROBE
+chmod +x "$TMP/pty-probe"
+export PTY_MEASUREMENTS="$TMP/pty-measurements.log" QUICKDRAW
+if run_pty "$TMP/pty-render" 12 29 120 40 "$TMP/pty-probe" \
+   && python3 - "$TMP/pty-render" "$PTY_MEASUREMENTS" <<'PY'
+import sys
+render_path, measurements_path = sys.argv[1:]
+measurements = open(measurements_path, encoding="utf-8").read()
+expected = [
+    "COLUMNS=120",
+    "tput cols=120",
+    "stty size < /dev/tty=12 29",
+    "tput cols 2>/dev/tty=120",
+    "tput cols < /dev/tty with COLUMNS unset=80",
+]
+for item in expected:
+    if item not in measurements:
+        raise SystemExit(f"missing PTY measurement {item!r}:\\n{measurements}")
+for number, line in enumerate(open(render_path, encoding="utf-8").read().splitlines(), 1):
+    if len(line) > 29:
+        raise SystemExit(f"rendered PTY line {number} is {len(line)} chars (> 29): {line!r}")
+PY
+then
+  echo "ok - PTY: COLUMNS=120 but 29x12 popup render fits its own width"
+  sed 's/^/    /' "$PTY_MEASUREMENTS"
+  pass=$((pass + 1))
+else
+  echo "FAIL - PTY: popup dimensions must come from its own terminal"
+  fail=$((fail + 1))
+fi
 # Restore the standard-width render for the path-resolution cases below.
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
 
@@ -231,7 +319,9 @@ cp "$STUB_SESSIONS_FILE" "$TMP/sessions-short.tsv"
 for n in 1010 1011 1012 1013 1014 1015 1016 1017; do
   printf 'wG\t%s\t%s\twG:p%s\tExtra orchestrator task %s\t11:11\t1\n' "$n" "$n" "$n" "$n" >> "$STUB_SESSIONS_FILE"
 done
-run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" HERDR_ACTIVE_WORKSPACE_ID=wH COLUMNS=29 LINES=6 "$QUICKDRAW" --list
+export HERDR_ACTIVE_WORKSPACE_ID=wH
+run_pty "$TMP/out" 6 29 120 40 "$QUICKDRAW" --list
+unset HERDR_ACTIVE_WORKSPACE_ID
 assert_width "scroll: viewport rows fit 29 columns" 29 "$TMP/out"
 if python3 - "$TMP/out" <<'PY'
 import sys
