@@ -85,13 +85,14 @@ the tmux popup except `o` (open in new terminal window), which herdr does not
 need — `M-E` already breaks the current pane out to a new Ghostty window.
 
 The popup shows a tree: each workspace is a project row, and its live
-orchestrator sessions are indented underneath as `● N  HH:MM  <title>` (`N` =
-running workers, `HH:MM` = session start, title = newest turn of that session,
-truncated to the popup width). Both row kinds are selectable: `Enter` on a
-workspace focuses it, `Enter` on an orchestrator focuses the workspace and then
-its pane (a dead pane leaves the workspace focused). Order keys (`J`/`K`, shifts,
-slot numbers) stay keyed by workspace and move the orchestrator rows with their
-workspace.
+orchestrator sessions are indented underneath with the newest turn title first
+and a right-aligned `●N` worker-count badge (omitted when the count is zero).
+Rows adapt to the actual popup width, truncating titles only when needed, and
+scroll to keep the selected row visible. Both row kinds are selectable: `Enter`
+on a workspace focuses it, `Enter` on an orchestrator focuses the workspace and
+then its pane (a dead pane leaves the workspace focused). Order keys (`J`/`K`,
+shifts, slot numbers) stay keyed by workspace and move the orchestrator rows
+with their workspace.
 
 The tree is fed by `pia-sessions` (one TSV row per live orchestrator session),
 resolved from `PATH`, then `$PIA_BIN_DIR`, then
@@ -107,8 +108,8 @@ key = ["alt+e"]
 type = "popup"
 command = "\"$HOME/dev/projects/quickdraw/scripts/quickdraw-herdr.sh\""
 description = "quickdraw workspace switcher"
-width = 32
-height = 14
+width = 60
+height = 20
 ```
 
 Reload with `herdr server reload-config` and press `Option/Alt+E`.

@@ -39,6 +39,23 @@ check_text() { # name expected actual
   fi
   check "$1" "$TMP/expected-text" "$TMP/actual-text"
 }
+assert_width() { # name terminal_width output_file
+  if python3 - "$2" "$3" <<'PY'
+import sys
+width = int(sys.argv[1])
+for number, line in enumerate(open(sys.argv[2], encoding="utf-8").read().splitlines(), 1):
+    if len(line) > width:
+        print(f"line {number} is {len(line)} characters (limit {width}): {line!r}")
+        sys.exit(1)
+PY
+  then
+    echo "ok - $1"
+    pass=$((pass + 1))
+  else
+    echo "FAIL - $1"
+    fail=$((fail + 1))
+  fi
+}
 
 # --- fixtures ---------------------------------------------------------------
 export HOME="$TMP/home"
@@ -89,26 +106,41 @@ printf 'wH\t1004\t44444\t-\tDeferred pane session\t10:10\t2\n' >> "$STUB_SESSION
 
 run() { # env-prefixed command with the popup-friendly env; stdout -> "$1"
   local out=$1; shift
-  env -u HERDR_WORKSPACE_ID -u HERDR_ACTIVE_WORKSPACE_ID TERM=xterm "$@" > "$out" 2>"$TMP/stderr"
+  env -u HERDR_WORKSPACE_ID -u HERDR_ACTIVE_WORKSPACE_ID TERM=xterm COLUMNS=29 LINES=12 "$@" > "$out" 2>"$TMP/stderr"
 }
 
 # --- 1. tree via pia-sessions on PATH --------------------------------------
 {
-  printf '1: threads-harness\t(wG) *\n'
-  printf '   ● 3  12:41  Resume worker sp…\n'
-  printf '   ● 0  09:05  A very long orch…\n'
-  printf '2: quickdraw\t(wH)\n'
-  printf '   ● 1  08:00  Fix order file\n'
-  printf '   ● 2  10:10  Deferred pane se…\n'
+  printf '> 1: threads-harness        *\n'
+  printf '    Resume worker spawn r… ●3\n'
+  printf '    A very long orchestrator…\n'
+  printf '  2: quickdraw\n'
+  printf '    Fix order file         ●1\n'
+  printf '    Deferred pane session  ●2\n'
 } > "$TMP/expected-tree"
 
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
-check "tree: order file, indented children, 32-col truncation" "$TMP/expected-tree" "$TMP/out"
+check "tree: title first, count badge right-aligned, zero count omitted" "$TMP/expected-tree" "$TMP/out"
+if grep -qF '●0' "$TMP/out" || grep -qF '12:41' "$TMP/out"; then
+  echo "FAIL - row: count zero has no badge and start time is omitted"
+  fail=$((fail + 1))
+else
+  echo "ok - row: count zero has no badge and start time is omitted"
+  pass=$((pass + 1))
+fi
+run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" COLUMNS=20 "$QUICKDRAW" --list
+assert_width "width: all rows fit 20 columns" 20 "$TMP/out"
+run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
+assert_width "width: all rows fit 29 columns" 29 "$TMP/out"
+run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" COLUMNS=57 "$QUICKDRAW" --list
+assert_width "width: all rows fit 57 columns" 57 "$TMP/out"
+# Restore the standard-width render for the path-resolution cases below.
+run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
 
 # --- 2. pia-sessions fails -> flat fallback --------------------------------
 {
-  printf '1: threads-harness\t(wG) *\n'
-  printf '2: quickdraw\t(wH)\n'
+  printf '> 1: threads-harness        *\n'
+  printf '  2: quickdraw\n'
 } > "$TMP/expected-flat"
 
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" STUB_SESSIONS_FAIL=1 "$QUICKDRAW" --list
@@ -152,12 +184,12 @@ check_text "move: J on first workspace saves new order" \
   $'quickdraw\nthreads-harness\n' "$(cat "$ORDER_FILE")"
 
 {
-  printf '1: quickdraw\t(wH)\n'
-  printf '   ● 1  08:00  Fix order file\n'
-  printf '   ● 2  10:10  Deferred pane se…\n'
-  printf '2: threads-harness\t(wG) *\n'
-  printf '   ● 3  12:41  Resume worker sp…\n'
-  printf '   ● 0  09:05  A very long orch…\n'
+  printf '  1: quickdraw\n'
+  printf '    Fix order file         ●1\n'
+  printf '    Deferred pane session  ●2\n'
+  printf '> 2: threads-harness        *\n'
+  printf '    Resume worker spawn r… ●3\n'
+  printf '    A very long orchestrator…\n'
 } > "$TMP/expected-moved"
 
 run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW" --list
@@ -166,15 +198,58 @@ check "move: children stay under their workspace" "$TMP/expected-moved" "$TMP/ou
 # --- 8. popup frame renders the selected row --------------------------------
 printf 'threads-harness\nquickdraw\n' > "$ORDER_FILE"
 printf 'jq' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
-if grep -qF '>  ● 3  12:41  Resume worker sp…' "$TMP/out" \
-   && grep -qF '   ● 2  10:10  Deferred pane se…' "$TMP/out" \
-   && grep -qF '1: threads-harness *' "$TMP/out"; then
+if grep -qF '>   Resume worker spawn r… ●3' "$TMP/out" \
+   && grep -qF '    Deferred pane session  ●2' "$TMP/out" \
+   && grep -qF '1: threads-harness' "$TMP/out"; then
   echo "ok - popup: selected child row, indented sibling row"
   pass=$((pass + 1))
 else
   echo "FAIL - popup: selected child row, indented sibling row"
   fail=$((fail + 1))
 fi
+
+printf '\033[Bq' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+if grep -qF '>   Resume worker spawn r… ●3' "$TMP/out"; then
+  echo "ok - arrows: Down selects the next child row"
+  pass=$((pass + 1))
+else
+  echo "FAIL - arrows: Down selects the next child row"
+  fail=$((fail + 1))
+fi
+
+printf '\033[Aq' | run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" "$QUICKDRAW"
+if grep -qF '>   Deferred pane session  ●2' "$TMP/out"; then
+  echo "ok - arrows: Up wraps to the last child row"
+  pass=$((pass + 1))
+else
+  echo "FAIL - arrows: Up wraps to the last child row"
+  fail=$((fail + 1))
+fi
+
+# --- 9. scrolling keeps a deep current workspace visible ---------------------
+cp "$STUB_SESSIONS_FILE" "$TMP/sessions-short.tsv"
+for n in 1010 1011 1012 1013 1014 1015 1016 1017; do
+  printf 'wG\t%s\t%s\twG:p%s\tExtra orchestrator task %s\t11:11\t1\n' "$n" "$n" "$n" "$n" >> "$STUB_SESSIONS_FILE"
+done
+run "$TMP/out" env PATH="$TMP/bin:$SAFE_PATH" HERDR_ACTIVE_WORKSPACE_ID=wH COLUMNS=29 LINES=6 "$QUICKDRAW" --list
+assert_width "scroll: viewport rows fit 29 columns" 29 "$TMP/out"
+if python3 - "$TMP/out" <<'PY'
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+assert len(lines) == 5, f"expected 5 viewport rows, got {len(lines)}"
+assert lines[0].endswith("↑"), f"missing above marker: {lines[0]!r}"
+assert lines[-1].endswith("↓"), f"missing below marker: {lines[-1]!r}"
+assert any(line.startswith("> 2: quickdraw") for line in lines), "selected workspace not visible"
+PY
+then
+  echo "ok - scroll: selected row stays visible with above/below markers"
+  pass=$((pass + 1))
+else
+  echo "FAIL - scroll: selected row stays visible with above/below markers"
+  sed 's/^/    /' "$TMP/out"
+  fail=$((fail + 1))
+fi
+cp "$TMP/sessions-short.tsv" "$STUB_SESSIONS_FILE"
 
 echo
 if [ "$fail" -eq 0 ]; then

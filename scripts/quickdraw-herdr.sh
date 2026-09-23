@@ -2,7 +2,7 @@
 # quickdraw for herdr — herdr port of scripts/quickdraw.sh (the tmux M-e switcher).
 # Lists herdr workspaces (tmux session ≈ herdr workspace) as a tree: each workspace
 # is a selectable project row, and the live orchestrator sessions of that workspace
-# (from pia-sessions) are indented under it as "● N  HH:MM  title".
+# (from pia-sessions) are indented under it with a title and trailing count badge.
 # Bound via [[keys.command]] type="popup" in ~/.config/herdr/config.toml.
 # Debug/smoke test: quickdraw-herdr.sh --list
 # Only re-exec if NOT already in bash 5+ (avoid infinite loop)
@@ -17,8 +17,29 @@ set -u
 
 HERDR="${HERDR_BIN_PATH:-herdr}"
 ORDER_FILE="$HOME/.config/herdr/quickdraw-order"
-# Width of the herdr popup; child rows are truncated to fit it.
-POPUP_WIDTH=32
+
+# COLUMNS is set by the popup PTY when available; tput covers shells that do
+# not export it. The fallback is the old popup's 29-column interior.
+get_terminal_width() {
+  local width="${COLUMNS:-}"
+  if [[ ! "$width" =~ ^[0-9]+$ ]] || [ "$width" -lt 1 ]; then
+    width=$(tput cols 2>/dev/null || true)
+  fi
+  if [[ ! "$width" =~ ^[0-9]+$ ]] || [ "$width" -lt 1 ]; then width=29; fi
+  printf '%s\n' "$width"
+}
+
+get_terminal_height() {
+  local height="${LINES:-}"
+  if [[ ! "$height" =~ ^[0-9]+$ ]] || [ "$height" -lt 1 ]; then
+    height=$(tput lines 2>/dev/null || true)
+  fi
+  if [[ ! "$height" =~ ^[0-9]+$ ]] || [ "$height" -lt 1 ]; then height=12; fi
+  printf '%s\n' "$height"
+}
+
+POPUP_WIDTH=$(get_terminal_width)
+viewport_start=0
 
 # Resolves the pia-sessions CLI: PATH, then $PIA_BIN_DIR, then ~/.pi/agent-astra/bin.
 resolve_pia_sessions() {
@@ -44,19 +65,17 @@ list_orchestrators() {
   [ -n "$out" ] && printf '%s\n' "$out"
 }
 
-# Truncates a title so a child row ("   ● N  HH:MM  title") fits POPUP_WIDTH columns.
-truncate_title() {
-  local title=$1 count=$2 avail
-  avail=$((POPUP_WIDTH - 14 - ${#count}))
-  if [ "$avail" -lt 1 ]; then avail=1; fi
-  if [ "${#title}" -gt "$avail" ]; then
-    if [ "$avail" -eq 1 ]; then
-      title="…"
-    else
-      title="${title:0:$((avail - 1))}…"
-    fi
+# Truncates by characters (not UTF-8 bytes); the popup symbols occupy one cell.
+truncate_text() {
+  local text=$1 max=$2
+  [ "$max" -gt 0 ] || { printf ''; return; }
+  if [ "${#text}" -le "$max" ]; then
+    printf '%s' "$text"
+  elif [ "$max" -eq 1 ]; then
+    printf '…'
+  else
+    printf '%s…' "${text:0:$((max - 1))}"
   fi
-  printf '%s\n' "$title"
 }
 
 # Emits TSV lines: workspace_id<TAB>label<TAB>number<TAB>focused(true|false)
@@ -122,12 +141,11 @@ save_order() {
 #   row_kind[i]    W (workspace/project row) or O (orchestrator child row)
 #   row_ws_idx[i]  display index of the owning workspace
 #   row_ws_id[i]   herdr workspace id
-#   row_text[i]    display text without the 2-column cursor prefix
 #   row_label/pane/session/count/hhmm/title/number: per row kind ("" when N/A)
 # Also refreshes ids[]/labels[] (workspaces only), which order/move use.
 load_rows() {
   row_kind=(); row_ws_idx=(); row_ws_id=(); row_label=(); row_number=()
-  row_pane=(); row_session=(); row_count=(); row_hhmm=(); row_title=(); row_text=()
+  row_pane=(); row_session=(); row_count=(); row_hhmm=(); row_title=()
   ids=(); labels=()
 
   local sessions
@@ -156,48 +174,149 @@ load_rows() {
     row_kind+=("W"); row_ws_idx+=("$((w - 1))"); row_ws_id+=("$id")
     row_label+=("$label"); row_number+=("$w")
     row_pane+=(""); row_session+=(""); row_count+=(""); row_hhmm+=(""); row_title+=("")
-    row_text+=("$w: $label")
 
     if [ -n "${orcs[$id]+x}" ]; then
-      local os opid opane otitle ohhmm ocount disp
+      local os opid opane otitle ohhmm ocount
       while IFS=$'\x1f' read -r os opid opane otitle ohhmm ocount; do
         [ -z "$os" ] && continue
-        disp=$(truncate_title "$otitle" "$ocount")
         row_kind+=("O"); row_ws_idx+=("$((w - 1))"); row_ws_id+=("$id")
         row_label+=(""); row_number+=("")
         row_pane+=("$opane"); row_session+=("$os"); row_count+=("$ocount")
-        row_hhmm+=("$ohhmm"); row_title+=("$disp")
-        row_text+=("● ${ocount}  ${ohhmm}  ${disp}")
+        row_hhmm+=("$ohhmm"); row_title+=("$otitle")
       done <<< "${orcs[$id]}"
     fi
   done < <(get_ordered_workspaces)
 }
 
-show_list() {
-  local current_id=$1
-  local selected_idx=$2
-  [ ${#row_text[@]} -eq 0 ] && exit 0
+# Formats one row within its terminal-cell budget. The optional scroll marker is
+# kept in a reserved final column so it never clips a title or count badge.
+render_row() {
+  local index=$1 current_id=$2 selected=$3 scroll_marker=$4
+  local prefix="  " row_width=$POPUP_WIDTH marker_width=${#4}
+  [ "$selected" = true ] && prefix="> "
+  row_width=$((row_width - marker_width))
+  [ "$row_width" -lt 0 ] && row_width=0
 
-  local output=""
-  output+=$'\033[H'
-  output+=$'\033[?25l'
-  output+=$'\033[K\n'
+  local body_width=$((row_width - ${#prefix}))
+  [ "$body_width" -lt 0 ] && body_width=0
+  local body="" line="${prefix}"
 
-  local i
-  for i in "${!row_text[@]}"; do
-    local prefix="  " marks=""
-    [ "$i" -eq "$selected_idx" ] && prefix="> "
-
-    if [ "${row_kind[$i]}" = "W" ]; then
-      [ "${row_ws_id[$i]}" = "$current_id" ] && marks="*"
-      output+="${prefix}${row_text[$i]} ${marks}"$'\033[K\n'
+  if [ "${row_kind[$index]}" = W ]; then
+    local base="${row_number[$index]}: " label="${row_label[$index]}" label_room
+    if [ "${row_ws_id[$index]}" = "$current_id" ]; then
+      label_room=$((body_width - ${#base} - 2))
+      [ "$label_room" -lt 0 ] && label_room=0
+      label=$(truncate_text "$label" "$label_room")
+      body="${base}${label}"
+      local padding=$((body_width - ${#body} - 1))
+      [ "$padding" -lt 0 ] && padding=0
+      printf -v body '%s%*s*' "$body" "$padding" ''
     else
-      output+="${prefix} ${row_text[$i]}"$'\033[K\n'
+      label_room=$((body_width - ${#base}))
+      [ "$label_room" -lt 0 ] && label_room=0
+      label=$(truncate_text "$label" "$label_room")
+      body="${base}${label}"
+    fi
+  else
+    local child_width=$((body_width - 2)) title="${row_title[$index]}"
+    local count="${row_count[$index]:-0}" badge="" normalized
+    normalized=$count
+    [ "$child_width" -lt 0 ] && child_width=0
+    while [[ "$normalized" == 0* && ${#normalized} -gt 1 ]]; do normalized=${normalized#0}; done
+    if [ -n "$normalized" ] && [ "$normalized" != 0 ]; then
+      badge="●${count}"
+      if [ "${#badge}" -gt "$child_width" ]; then
+        if [ "$child_width" -eq 1 ]; then
+          badge="●"
+        elif [ "$child_width" -gt 1 ]; then
+          badge="●${count:0:$((child_width - 2))}…"
+        else
+          badge=""
+        fi
+      fi
+    fi
+
+    if [ -n "$badge" ]; then
+      local title_room=$((child_width - ${#badge} - 1))
+      [ "$title_room" -lt 0 ] && title_room=0
+      title=$(truncate_text "$title" "$title_room")
+      local padding=$((child_width - ${#title} - ${#badge}))
+      [ "$padding" -lt 0 ] && padding=0
+      printf -v body '  %s%*s%s' "$title" "$padding" '' "$badge"
+    else
+      title=$(truncate_text "$title" "$child_width")
+      body="  ${title}"
+    fi
+  fi
+
+  line+="$body$scroll_marker"
+  printf '%s' "$line"
+}
+
+select_current_row() {
+  selected_idx=0
+  local i
+  for i in "${!row_kind[@]}"; do
+    if [ "${row_kind[$i]}" = W ] && [ "${row_ws_id[$i]}" = "$current_id" ]; then
+      selected_idx=$i
+      break
+    fi
+  done
+}
+
+# Draw the current viewport. One PTY row is reserved by the clear-line/header
+# output, so list capacity is terminal height minus one.
+render_view() {
+  local current_id=$1 selected_idx=$2 interactive=$3
+  local total=${#row_kind[@]}
+  [ "$total" -gt 0 ] || return 0
+
+  local height visible
+  height=$(get_terminal_height)
+  visible=$((height - 1))
+  [ "$visible" -lt 1 ] && visible=1
+
+  if [ "$selected_idx" -lt "$viewport_start" ]; then
+    viewport_start=$selected_idx
+  elif [ "$selected_idx" -ge $((viewport_start + visible)) ]; then
+    viewport_start=$((selected_idx - visible + 1))
+  fi
+  [ "$viewport_start" -lt 0 ] && viewport_start=0
+
+  local end=$((viewport_start + visible))
+  [ "$end" -gt "$total" ] && end=$total
+  local output="" i selected marker
+  if [ "$interactive" = true ]; then
+    output+=$'\033[H\033[?25l\033[K\n'
+  fi
+
+  for ((i = viewport_start; i < end; i++)); do
+    selected=false
+    [ "$i" -eq "$selected_idx" ] && selected=true
+    marker=""
+    if [ "$i" -eq "$viewport_start" ] && [ "$viewport_start" -gt 0 ]; then marker="↑"; fi
+    if [ "$i" -eq $((end - 1)) ] && [ "$end" -lt "$total" ]; then
+      if [ -n "$marker" ]; then marker="↑↓"; else marker="↓"; fi
+    fi
+    local line
+    line=$(render_row "$i" "$current_id" "$selected" "$marker")
+    if [ "$interactive" = true ]; then
+      output+="$line"$'\033[K\n'
+    else
+      output+="$line"$'\n'
     fi
   done
 
-  output+=$'\033[J'
-  printf '%s' "$output"
+  if [ "$interactive" = true ]; then
+    output+=$'\033[J'
+    printf '%s' "$output"
+  else
+    printf '%s' "$output"
+  fi
+}
+
+show_list() {
+  render_view "$1" "$2" true
 }
 
 # First row index of the workspace block whose display index is $1.
@@ -326,12 +445,7 @@ inner() {
   current_id=$(detect_current_id)
   load_rows
 
-  selected_idx=0
-  for i in "${!row_kind[@]}"; do
-    if [ "${row_kind[$i]}" = "W" ] && [ "${row_ws_id[$i]}" = "$current_id" ]; then
-      selected_idx=$i; break
-    fi
-  done
+  select_current_row
 
   # Shift+number → slot number
   declare -A SLOT_MAP=([!]=1 [@]=2 ['#']=3 ['$']=4 [%]=5 ['^']=6 [&]=7 ['*']=8 ['(']=9 [')']=10)
@@ -441,19 +555,12 @@ inner() {
   done
 }
 
-# Non-interactive smoke test: print the tree (workspaces + orchestrators).
+# Non-interactive smoke test: print the same width-limited viewport as the popup.
 if [ "${1:-}" = "--list" ]; then
   current_id=$(detect_current_id)
   load_rows
-  for r in "${!row_kind[@]}"; do
-    if [ "${row_kind[$r]}" = "W" ]; then
-      mark=""
-      [ "${row_ws_id[$r]}" = "$current_id" ] && mark=" *"
-      printf '%s: %s\t(%s)%s\n' "${row_number[$r]}" "${row_label[$r]}" "${row_ws_id[$r]}" "$mark"
-    else
-      printf '   ● %s  %s  %s\n' "${row_count[$r]}" "${row_hhmm[$r]}" "${row_title[$r]}"
-    fi
-  done
+  select_current_row
+  render_view "$current_id" "$selected_idx" false
   exit 0
 fi
 
