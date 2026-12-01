@@ -148,7 +148,10 @@ open_in_terminal() {
 
   # POSIX-safe quoting: wrap in single quotes, escape embedded single quotes
   local safe_name="'${session_name//\'/\'\\\'\'}'"
-  local attach="tmux attach-session -t $safe_name"
+  local socket
+  socket="$(tmux display-message -p '#{socket_path}')"
+  local safe_socket="'${socket//\'/\'\\\'\'}'"
+  local attach="env -u TMUX tmux -S $safe_socket attach-session -t $safe_name"
 
   case "$terminal" in
     ghostty)
